@@ -153,8 +153,9 @@ class TestProcessLauncher:
     @mock.patch("esrally.utils.io.get_size")
     @mock.patch("os.chdir")
     @mock.patch("esrally.mechanic.launcher.wait_for_pidfile", return_value=MOCK_PID_VALUE)
+    @mock.patch("esrally.mechanic.launcher.wait_for_node_started", return_value=True)
     @mock.patch("psutil.Process", new=MockProcess)
-    def test_daemon_start_stop(self, wait_for_pidfile, chdir, get_size, supports, java_home):
+    def test_daemon_start_stop(self, wait_for_node_started, wait_for_pidfile, chdir, get_size, supports, java_home):
         cfg = config.Config()
         cfg.add(config.Scope.application, "node", "root.dir", "test")
         cfg.add(config.Scope.application, "mechanic", "runtime.jdk", None)
@@ -183,6 +184,9 @@ class TestProcessLauncher:
         nodes = proc_launcher.start(node_configs)
         assert len(nodes) == 2
         assert nodes[0].pid == MOCK_PID_VALUE
+        # startup is only complete once the node has reported it, not when the pid file shows up
+        assert wait_for_node_started.call_count == 2
+        wait_for_node_started.assert_called_with("/tmp/logs/server", mock.ANY, MOCK_PID_VALUE, 300.0, mock.ANY)
 
         stopped_nodes = proc_launcher.stop(nodes, ms)
         # all nodes should be stopped
@@ -312,6 +316,58 @@ class TestProcessLauncher:
         with mock.patch("builtins.open", mock_open_with_delayed_write(read_data="4321")):
             ret = launcher.wait_for_pidfile("testpidfile", clock=testclock)
             assert ret == 4321
+
+    @mock.patch("esrally.time.sleep")
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "[2024-05-01T10:00:00,123][INFO ][o.e.n.Node               ] [rally0] started",
+            "[2024-05-01T10:00:00,123][INFO ][o.e.n.Node               ] [rally0] started {rally0}{3fVdLsR}{127.0.0.1}",
+        ],
+    )
+    def test_wait_for_node_started_sees_started_message(self, sleep, line, tmp_path):
+        log = tmp_path / "rally-benchmark.log"
+        log.write_text("[2024-05-01T10:00:00,100][INFO ][o.e.n.Node               ] [rally0] starting ...\n" + line + "\n")
+
+        with mock.patch("psutil.pid_exists", return_value=True):
+            assert launcher.wait_for_node_started(str(tmp_path), {}, MOCK_PID_VALUE, clock=MockClock(IterationBasedStopWatch(3)))
+        sleep.assert_not_called()
+
+    @mock.patch("esrally.time.sleep")
+    def test_wait_for_node_started_ignores_output_of_earlier_runs(self, sleep, tmp_path):
+        started = "[2024-05-01T10:00:00,123][INFO ][o.e.n.Node               ] [rally0] started\n"
+        log = tmp_path / "rally-benchmark.log"
+        log.write_text(started)
+        offsets = launcher.log_offsets(str(tmp_path))
+
+        with mock.patch("psutil.pid_exists", return_value=True):
+            # only the old message is there, so the wait runs into the timeout
+            assert not launcher.wait_for_node_started(
+                str(tmp_path), offsets, MOCK_PID_VALUE, timeout=2, clock=MockClock(IterationBasedStopWatch(3))
+            )
+            # the node appends its message to the same file
+            with open(log, "a") as f:
+                f.write(started)
+            assert launcher.wait_for_node_started(str(tmp_path), offsets, MOCK_PID_VALUE, clock=MockClock(IterationBasedStopWatch(3)))
+
+    @mock.patch("esrally.time.sleep")
+    def test_wait_for_node_started_does_not_match_other_log_lines(self, sleep, tmp_path):
+        log = tmp_path / "rally-benchmark.log"
+        log.write_text(
+            "[2024-05-01T10:00:00,100][INFO ][o.e.n.Node               ] [rally0] starting ...\n"
+            "[2024-05-01T10:00:00,110][INFO ][o.e.h.n.Netty4HttpServerTransport] [rally0] publish_address {127.0.0.1:39200}, started\n"
+        )
+
+        with mock.patch("psutil.pid_exists", return_value=True):
+            assert not launcher.wait_for_node_started(
+                str(tmp_path), {}, MOCK_PID_VALUE, timeout=2, clock=MockClock(IterationBasedStopWatch(3))
+            )
+
+    @mock.patch("esrally.time.sleep")
+    def test_wait_for_node_started_stops_when_process_exited(self, sleep, tmp_path):
+        with mock.patch("psutil.pid_exists", return_value=False):
+            assert not launcher.wait_for_node_started(str(tmp_path), {}, MOCK_PID_VALUE, clock=MockClock(IterationBasedStopWatch(10)))
+        sleep.assert_not_called()
 
 
 class IterationBasedStopWatch:

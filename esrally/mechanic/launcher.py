@@ -14,8 +14,10 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import glob
 import logging
 import os
+import re
 import shlex
 import subprocess
 
@@ -116,12 +118,74 @@ def wait_for_pidfile(pidfilename, timeout=60, clock=time.Clock):
     raise exceptions.LaunchError(msg)
 
 
+# Matches the message that Elasticsearch logs once the node has completed startup, e.g. "[rally0] started" (7.x) or
+# "[rally0] started {rally0}{...}" (8.x and later).
+NODE_STARTED_PATTERN = re.compile(r"o\.e\.n\.Node\s*\]\s*(\[[^\]]*\]\s*)?started\b")
+
+
+def log_offsets(log_dir):
+    """
+    :param log_dir: The directory with the node's server logs.
+    :return: A dict that maps each plain text server log in that directory to its current size.
+    """
+    offsets = {}
+    for path in glob.glob(os.path.join(glob.escape(log_dir), "*.log")):
+        try:
+            offsets[path] = os.path.getsize(path)
+        except OSError:
+            pass
+    return offsets
+
+
+def _log_reports_started(log_dir, offsets):
+    for path in glob.glob(os.path.join(glob.escape(log_dir), "*.log")):
+        try:
+            with open(path, "rb") as f:
+                # Skip what was written by earlier runs. If the file has been rotated, read it from the start.
+                start = offsets.get(path, 0)
+                if os.path.getsize(path) < start:
+                    start = 0
+                f.seek(start)
+                if NODE_STARTED_PATTERN.search(f.read().decode("utf-8", errors="replace")):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def wait_for_node_started(log_dir, offsets, pid, timeout=300, clock=time.Clock):
+    """
+    The pid file shows up as soon as the Elasticsearch process has been forked, long before the node can serve requests.
+    This waits until the node's server log reports that startup has finished.
+
+    :param log_dir: The directory with the node's server logs.
+    :param offsets: Log sizes as returned by ``log_offsets`` before the node was started.
+    :param pid: The process id of the node. Waiting ends early when this process is gone.
+    :param timeout: Maximum time to wait in seconds.
+    :param clock: The clock to use.
+    :return: ``True`` if the node reported that it has started, ``False`` if the process exited or the timeout expired.
+    """
+    logger = logging.getLogger(__name__)
+    stop_watch = clock.stop_watch()
+    stop_watch.start()
+    while stop_watch.split_time() < timeout:
+        if _log_reports_started(log_dir, offsets):
+            return True
+        if not psutil.pid_exists(pid):
+            logger.warning("Process [%s] exited before its node reported a successful startup.", pid)
+            return False
+        time.sleep(0.5)
+    logger.warning("Node with PID [%s] did not report a successful startup in [%s] seconds.", pid, timeout)
+    return False
+
+
 class ProcessLauncher:
     """
     Launcher is responsible for starting and stopping the benchmark candidate.
     """
 
     PROCESS_WAIT_TIMEOUT_SECONDS = 90.0
+    NODE_STARTUP_TIMEOUT_SECONDS = 300.0
 
     def __init__(self, cfg: types.Config, clock=time.Clock):
         self.cfg = cfg
@@ -160,9 +224,13 @@ class ProcessLauncher:
 
         t = telemetry.Telemetry(enabled_devices, devices=node_telemetry)
         env = self._prepare_env(node_name, java_home, t)
+        node_log_dir = os.path.join(node_configuration.node_root_path, "logs", "server")
+        offsets = log_offsets(node_log_dir)
         t.on_pre_node_start(node_name)
         node_pid = self._start_process(binary_path, env)
-        self.logger.info("Successfully started node [%s] with PID [%s].", node_name, node_pid)
+        self.logger.info("Started node [%s] with PID [%s]. Waiting for it to finish startup.", node_name, node_pid)
+        if wait_for_node_started(node_log_dir, offsets, node_pid, self.NODE_STARTUP_TIMEOUT_SECONDS, self._clock):
+            self.logger.info("Node [%s] has successfully started.", node_name)
         node = cluster.Node(node_pid, binary_path, host_name, node_name, t)
 
         self.logger.info("Attaching telemetry devices to node [%s].", node_name)
